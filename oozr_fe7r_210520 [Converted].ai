@@ -1,0 +1,709 @@
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const board = document.getElementById('gameBoard');
+const video = document.getElementById('videoFeed');
+const startOverlay = document.getElementById('startOverlay');
+const gameOverOverlay = document.getElementById('gameOverOverlay');
+const startBtn = document.getElementById('startBtn');
+const restartBtn = document.getElementById('restartBtn');
+const trackStatus = document.getElementById('trackStatus');
+const hudScore = document.getElementById('score');
+const hudLives = document.getElementById('lives');
+const hudLevel = document.getElementById('level');
+const hudPower = document.getElementById('power');
+const fpsEl = document.getElementById('fps');
+const calibrationEl = document.getElementById('calibration');
+
+const player = { x: canvas.width * 0.5, y: canvas.height * 0.75, radius: 18 };
+const astronautImg = new Image();
+astronautImg.src = 'Artboard 1.png';
+let astronautReady = false;
+astronautImg.onload = () => { astronautReady = true; };
+const alienImg = new Image();
+alienImg.src = 'alien.png';
+let alienReady = false;
+alienImg.onload = () => { alienReady = true; };
+const backgroundImg = new Image();
+backgroundImg.src = 'background.png';
+let backgroundReady = false;
+backgroundImg.onload = () => { backgroundReady = true; };
+const asteroidImagePaths = ['asteroid1.png', 'asteroid2.png', 'asteroid3.png'];
+const asteroidImages = asteroidImagePaths.map((src) => {
+  const img = new Image();
+  img.src = src;
+  return img;
+});
+let facePos = { x: 0.5, y: 0.5 }; // normalized 0-1
+let filteredFacePos = { x: 0.5, y: 0.5 };
+let smoothing = 0.15;
+let running = false;
+let lastTime = 0;
+let asteroidTimer = 0;
+let asteroidInterval = 1500;
+let levelTimer = 0;
+let level = 1;
+let score = 0;
+let lives = 3;
+let asteroids = [];
+let aliens = [];
+let alienTimer = 0;
+let alienInterval = 3000;
+let powerups = [];
+let powerupTimer = 0;
+let powerupInterval = 9000;
+let shieldActive = false;
+let shieldTimer = 0;
+let gestureCooldown = 0;
+let frameCount = 0;
+let fps = 0;
+let prevFace = { x: 0.5, y: 0.5 };
+let hitFlash = 0;
+const moveKeys = new Set(['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright']);
+const pressedKeys = new Set();
+const ASTRONAUT_DRAW_SCALE = 5.5;
+const ALIEN_FIXED_SIZE = 20;
+const ALIEN_DRAW_SCALE = 4.5;
+const KEYBOARD_OFFSET_MAX = 18;
+const KEYBOARD_OFFSET_LERP = 0.22;
+const KEYBOARD_RETURN_LERP = 0.16;
+const KEYBOARD_FALLBACK_SPEED = 16;
+let faceVisible = true;
+let keyboardAnchor = { x: player.x, y: player.y };
+let keyboardOffset = { x: 0, y: 0 };
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function resizeCanvas() {
+  const prevWidth = canvas.width || 1;
+  const prevHeight = canvas.height || 1;
+  const width = Math.max(320, Math.floor(board.clientWidth));
+  const height = Math.max(200, Math.floor(board.clientHeight));
+  canvas.width = width;
+  canvas.height = height;
+
+  // Keep player at the same relative screen position after resize.
+  player.x = (player.x / prevWidth) * width;
+  player.y = (player.y / prevHeight) * height;
+  player.x = clamp(player.x, player.radius, width - player.radius);
+  player.y = clamp(player.y, player.radius, height - player.radius);
+}
+
+function updateUI() {
+  hudScore.textContent = `Score: ${score}`;
+  hudLives.textContent = `Lives: ${lives}`;
+  hudLevel.textContent = `Level: ${level}`;
+  fpsEl.textContent = `FPS: ${fps.toFixed(0)}`;
+  const powerText = shieldActive
+    ? `Shield: ${shieldTimer.toFixed(1)}s`
+    : 'Power: collect orbs';
+  hudPower.textContent = powerText;
+}
+
+function resetGame() {
+  asteroids = [];
+  aliens = [];
+  powerups = [];
+  score = 0;
+  lives = 3;
+  level = 1;
+  asteroidInterval = 1500;
+  levelTimer = 0;
+  asteroidTimer = 0;
+  alienTimer = 0;
+  powerupTimer = 0;
+  shieldActive = false;
+  shieldTimer = 0;
+  gestureCooldown = 0;
+  hitFlash = 0;
+  player.x = canvas.width * 0.5;
+  player.y = canvas.height * 0.75;
+  keyboardAnchor.x = player.x;
+  keyboardAnchor.y = player.y;
+  keyboardOffset.x = 0;
+  keyboardOffset.y = 0;
+  faceVisible = true;
+  running = true;
+  lastTime = performance.now();
+  frameCount = 0;
+  gameOverOverlay.style.display = 'none';
+  startOverlay.style.display = 'none';
+  calibrationEl.textContent = 'Tracking... keep your face visible.';
+  requestAnimationFrame(loop);
+}
+
+function createRock(size) {
+  const sides = 6 + Math.floor(Math.random() * 5);
+  const points = [];
+  for (let i = 0; i < sides; i++) {
+    const angle = (i / sides) * Math.PI * 2 + (Math.random() - 0.5) * 0.2;
+    const radius = size * (0.7 + Math.random() * 0.4);
+    points.push({ x: Math.cos(angle) * radius, y: Math.sin(angle) * radius });
+  }
+
+  const craters = Array.from({ length: 2 + Math.floor(Math.random() * 3) }, () => {
+    const r = size * 0.12 + Math.random() * size * 0.12;
+    const angle = Math.random() * Math.PI * 2;
+    const dist = Math.random() * size * 0.4;
+    return { x: Math.cos(angle) * dist, y: Math.sin(angle) * dist, r };
+  });
+
+  return {
+    points,
+    craters,
+    rotation: Math.random() * Math.PI * 2,
+    rotationSpeed: (Math.random() * 0.6 - 0.3) * 0.6,
+    hue: 18 + Math.random() * 12,
+  };
+}
+
+function pickRandomLoadedAsteroidImage() {
+  const readyImages = asteroidImages.filter((img) => img.complete && img.naturalWidth > 0);
+  if (!readyImages.length) {
+    return null;
+  }
+  return readyImages[Math.floor(Math.random() * readyImages.length)];
+}
+
+function spawnAsteroid() {
+  const x = Math.random() * canvas.width;
+  const speed = 80 + level * 20 + Math.random() * 40;
+  const size = 24 + Math.random() * 36;
+  const image = pickRandomLoadedAsteroidImage();
+  const shape = createRock(size);
+  asteroids.push({ x, y: -size, speed, size, image, ...shape });
+}
+
+function updateAsteroids(dt) {
+  asteroidTimer += dt;
+  const interval = Math.max(700, asteroidInterval - level * 30);
+  if (asteroidTimer > interval) {
+    spawnAsteroid();
+    asteroidTimer = 0;
+  }
+
+  for (let i = asteroids.length - 1; i >= 0; i--) {
+    const a = asteroids[i];
+    const dx = player.x - a.x;
+    a.x += dx * 0.0025; // slight homing
+    a.y += a.speed * (dt / 1000);
+    a.rotation += a.rotationSpeed * (dt / 1000);
+
+    const distSq = (a.x - player.x) ** 2 + (a.y - player.y) ** 2;
+    const radiusSum = a.size + player.radius;
+    if (distSq < radiusSum * radiusSum) {
+      asteroids.splice(i, 1);
+      if (shieldActive) {
+        // absorb hit while shield is active
+      } else {
+        lives -= 1;
+        hitFlash = 320;
+        if (lives <= 0) {
+          running = false;
+          showGameOver();
+        }
+      }
+      continue;
+    }
+
+    if (a.y - a.size > canvas.height) {
+      asteroids.splice(i, 1);
+      score += 1;
+    }
+  }
+}
+
+function spawnAlien() {
+  const x = Math.random() * canvas.width;
+  const speed = 60 + level * 18 + Math.random() * 25;
+  const size = ALIEN_FIXED_SIZE;
+  const phase = Math.random() * Math.PI * 2;
+  aliens.push({ x, y: -size, speed, size, phase, wobble: 30 + Math.random() * 25 });
+}
+
+function updateAliens(dt) {
+  alienTimer += dt;
+  const interval = Math.max(1600, alienInterval - level * 45);
+  if (alienTimer > interval) {
+    spawnAlien();
+    alienTimer = 0;
+  }
+
+  for (let i = aliens.length - 1; i >= 0; i--) {
+    const a = aliens[i];
+    a.phase += dt * 0.005;
+    const homing = (player.x - a.x) * 0.0045;
+    a.x += Math.sin(a.phase) * (a.wobble * dt / 1000) + homing;
+    a.y += a.speed * (dt / 1000);
+
+    const distSq = (a.x - player.x) ** 2 + (a.y - player.y) ** 2;
+    const radiusSum = a.size + player.radius * 0.85;
+    if (distSq < radiusSum * radiusSum) {
+      aliens.splice(i, 1);
+      if (shieldActive) {
+        // shield absorbs
+      } else {
+        lives -= 1;
+        hitFlash = 320;
+        if (lives <= 0) {
+          running = false;
+          showGameOver();
+        }
+      }
+      continue;
+    }
+
+    if (a.y - a.size > canvas.height) {
+      aliens.splice(i, 1);
+    }
+  }
+}
+
+function spawnPowerup() {
+  const x = Math.random() * canvas.width;
+  const size = 12;
+  powerups.push({ x, y: -size, size, speed: 70, type: 'shield', pulse: 0 });
+}
+
+function updatePowerups(dt) {
+  powerupTimer += dt;
+  const interval = Math.max(6000, powerupInterval - level * 120);
+  if (powerupTimer > interval) {
+    spawnPowerup();
+    powerupTimer = 0;
+  }
+
+  for (let i = powerups.length - 1; i >= 0; i--) {
+    const p = powerups[i];
+    p.pulse += dt * 0.005;
+    p.y += p.speed * (dt / 1000);
+    if (p.y - p.size > canvas.height) {
+      powerups.splice(i, 1);
+      continue;
+    }
+
+    const distSq = (p.x - player.x) ** 2 + (p.y - player.y) ** 2;
+    const radiusSum = p.size + player.radius;
+    if (distSq < radiusSum * radiusSum) {
+      powerups.splice(i, 1);
+      activatePowerup();
+      gestureCooldown = 0;
+    }
+  }
+}
+
+function activatePowerup() {
+  if (shieldActive) {
+    // extend shield slightly if already active
+    shieldTimer = Math.min(shieldTimer + 1.0, 3.5);
+    return;
+  }
+  shieldActive = true;
+  shieldTimer = 2.0;
+}
+
+function drawStarfield() {
+  if (backgroundReady) {
+    const maxOffsetX = 24;
+    const maxOffsetY = 14;
+    const normX = (filteredFacePos.x - 0.5) * 2;
+    const normY = (filteredFacePos.y - 0.5) * 2;
+    const offsetX = -normX * maxOffsetX;
+    const offsetY = -normY * maxOffsetY;
+
+    // Draw slightly oversized so panning never reveals empty edges.
+    const drawW = canvas.width + maxOffsetX * 2;
+    const drawH = canvas.height + maxOffsetY * 2;
+    const drawX = -maxOffsetX + offsetX;
+    const drawY = -maxOffsetY + offsetY;
+    ctx.drawImage(backgroundImg, drawX, drawY, drawW, drawH);
+    return;
+  }
+
+  ctx.fillStyle = '#050915';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  for (let i = 0; i < 40; i++) {
+    const x = (i * 53 + frameCount * 0.7) % canvas.width;
+    const y = (i * 97 + frameCount * 1.3) % canvas.height;
+    ctx.fillRect(x, y, 2, 2);
+  }
+}
+
+function drawAstronaut() {
+  const r = player.radius;
+  const w = r * ASTRONAUT_DRAW_SCALE;
+  const h = r * ASTRONAUT_DRAW_SCALE;
+
+  ctx.save();
+  ctx.translate(player.x, player.y);
+
+  // shadow for depth
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath();
+  ctx.ellipse(0, r * 1.2, r * 1.25, r * 0.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (astronautReady) {
+    ctx.drawImage(astronautImg, -w * 0.5, -h * 0.7, w, h);
+  } else {
+    // fallback vector body while image loads
+    ctx.fillStyle = '#5cf0ff';
+    ctx.shadowColor = '#5cf0ff';
+    ctx.shadowBlur = 16;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawPowerups() {
+  for (const p of powerups) {
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, p.size * 2.2);
+    glow.addColorStop(0, 'rgba(92,240,255,0.6)');
+    glow.addColorStop(1, 'rgba(92,240,255,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(0, 0, p.size * 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#0b1228';
+    ctx.beginPath();
+    ctx.arc(0, 0, p.size * 1.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    const core = ctx.createLinearGradient(-p.size, -p.size, p.size, p.size);
+    core.addColorStop(0, '#5cf0ff');
+    core.addColorStop(1, '#7dffb3');
+    ctx.fillStyle = core;
+    ctx.beginPath();
+    ctx.arc(0, 0, p.size, 0, Math.PI * 2);
+    ctx.fill();
+
+    // pulsing ring
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = 2;
+    const ring = p.size * (1.25 + Math.sin(p.pulse) * 0.2);
+    ctx.beginPath();
+    ctx.arc(0, 0, ring, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+}
+
+function drawAliens() {
+  for (const a of aliens) {
+    ctx.save();
+    ctx.translate(a.x, a.y);
+    const maxDiameter = a.size * ALIEN_DRAW_SCALE;
+    let w = maxDiameter;
+    let h = maxDiameter;
+    if (alienReady && alienImg.naturalWidth > 0 && alienImg.naturalHeight > 0) {
+      const aspect = alienImg.naturalWidth / alienImg.naturalHeight;
+      if (aspect > 1) {
+        h = maxDiameter / aspect;
+      } else {
+        w = maxDiameter * aspect;
+      }
+    }
+
+    // subtle shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.beginPath();
+    ctx.ellipse(0, h * 0.35, w * 0.45, h * 0.18, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (alienReady) {
+      ctx.drawImage(alienImg, -w * 0.5, -h * 0.55, w, h);
+    } else {
+      // fallback vector body
+      const bodyGrad = ctx.createLinearGradient(-a.size, -a.size, a.size, a.size);
+      bodyGrad.addColorStop(0, '#4ff1a0');
+      bodyGrad.addColorStop(1, '#2fb4ff');
+      ctx.fillStyle = bodyGrad;
+      ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+      ctx.lineWidth = 2;
+
+      ctx.beginPath();
+      ctx.ellipse(0, 0, a.size * 1.1, a.size * 0.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+}
+
+function drawAsteroids() {
+  for (const a of asteroids) {
+    ctx.save();
+    ctx.translate(a.x, a.y);
+    ctx.rotate(a.rotation);
+
+    if (a.image && a.image.complete && a.image.naturalWidth > 0) {
+      const maxDiameter = a.size * 3;
+      const aspect = a.image.naturalWidth / a.image.naturalHeight;
+      let drawW = maxDiameter;
+      let drawH = maxDiameter;
+      if (aspect > 1) {
+        drawH = maxDiameter / aspect;
+      } else {
+        drawW = maxDiameter * aspect;
+      }
+      ctx.drawImage(a.image, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
+      ctx.restore();
+      continue;
+    }
+
+    const grad = ctx.createLinearGradient(-a.size, -a.size, a.size, a.size);
+    grad.addColorStop(0, `hsl(${a.hue}, 40%, 22%)`);
+    grad.addColorStop(0.55, `hsl(${a.hue}, 50%, 35%)`);
+    grad.addColorStop(1, `hsl(${a.hue}, 55%, 48%)`);
+
+    ctx.fillStyle = grad;
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+    ctx.lineWidth = 2;
+
+    ctx.beginPath();
+    ctx.moveTo(a.points[0].x, a.points[0].y);
+    for (let i = 1; i < a.points.length; i++) {
+      ctx.lineTo(a.points[i].x, a.points[i].y);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // rim light for depth
+    ctx.strokeStyle = `hsla(${a.hue}, 70%, 75%, 0.65)`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(a.points[0].x, a.points[0].y);
+    for (let i = 1; i < a.points.length; i++) {
+      ctx.lineTo(a.points[i].x, a.points[i].y);
+    }
+    ctx.closePath();
+    ctx.stroke();
+
+    // craters
+    for (const c of a.craters) {
+      ctx.fillStyle = `hsla(${a.hue}, 30%, 18%, 0.55)`;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = `hsla(${a.hue}, 40%, 55%, 0.6)`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(c.x - c.r * 0.25, c.y - c.r * 0.25, c.r * 0.6, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+}
+
+function loop(ts) {
+  if (!running) return;
+  const dt = ts - lastTime;
+  lastTime = ts;
+  frameCount++;
+   
+  gestureCooldown = Math.max(0, gestureCooldown - dt);
+  hitFlash = Math.max(0, hitFlash - dt);
+
+  // simple FPS estimator
+  if (frameCount % 10 === 0) {
+    fps = 1000 / dt;
+  }
+
+  // update level every 15s
+  levelTimer += dt;
+  if (levelTimer > 15000) {
+    levelTimer = 0;
+    level += 1;
+  }
+
+  let moveX = 0;
+  let moveY = 0;
+  if (pressedKeys.has('a') || pressedKeys.has('arrowleft')) moveX -= 1;
+  if (pressedKeys.has('d') || pressedKeys.has('arrowright')) moveX += 1;
+  if (pressedKeys.has('w') || pressedKeys.has('arrowup')) moveY -= 1;
+  if (pressedKeys.has('s') || pressedKeys.has('arrowdown')) moveY += 1;
+
+  if (faceVisible) {
+    keyboardOffset.x = lerp(keyboardOffset.x, 0, KEYBOARD_RETURN_LERP);
+    keyboardOffset.y = lerp(keyboardOffset.y, 0, KEYBOARD_RETURN_LERP);
+
+    // smooth player toward face point while tracking is available
+    player.x = lerp(player.x, filteredFacePos.x * canvas.width, 0.25);
+    player.y = lerp(player.y, filteredFacePos.y * canvas.height, 0.25);
+    keyboardAnchor.x = player.x;
+    keyboardAnchor.y = player.y;
+  } else {
+    const targetX = moveX * KEYBOARD_OFFSET_MAX;
+    const targetY = moveY * KEYBOARD_OFFSET_MAX;
+    keyboardOffset.x = lerp(keyboardOffset.x, targetX, KEYBOARD_OFFSET_LERP);
+    keyboardOffset.y = lerp(keyboardOffset.y, targetY, KEYBOARD_OFFSET_LERP);
+
+    if (moveX === 0) {
+      keyboardOffset.x = lerp(keyboardOffset.x, 0, KEYBOARD_RETURN_LERP);
+    }
+    if (moveY === 0) {
+      keyboardOffset.y = lerp(keyboardOffset.y, 0, KEYBOARD_RETURN_LERP);
+    }
+
+    player.x = keyboardAnchor.x + keyboardOffset.x;
+    player.y = keyboardAnchor.y + keyboardOffset.y;
+  }
+
+  player.x = clamp(player.x, player.radius, canvas.width - player.radius);
+  player.y = clamp(player.y, player.radius, canvas.height - player.radius);
+
+    // track motion (currently not used for activation)
+    prevFace.x = filteredFacePos.x;
+    prevFace.y = filteredFacePos.y;
+
+  // shield countdown
+  if (shieldActive) {
+    shieldTimer -= dt / 1000;
+    if (shieldTimer <= 0) {
+      shieldActive = false;
+      shieldTimer = 0;
+    }
+  }
+
+  updateAsteroids(dt);
+  updateAliens(dt);
+  updatePowerups(dt);
+
+  ctx.save();
+  if (hitFlash > 0) {
+    const s = (hitFlash / 320) * 4;
+    ctx.translate((Math.random() - 0.5) * s, (Math.random() - 0.5) * s);
+  }
+  drawStarfield();
+  drawPowerups();
+  drawAsteroids();
+  drawAliens();
+  drawAstronaut();
+  ctx.restore();
+
+  if (hitFlash > 0) {
+    const alpha = 0.35 * (hitFlash / 320);
+    ctx.fillStyle = `rgba(255, 80, 80, ${alpha})`;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  updateUI();
+
+  requestAnimationFrame(loop);
+}
+
+function showGameOver() {
+  document.getElementById('finalScore').textContent = `Score: ${score}`;
+  gameOverOverlay.style.display = 'grid';
+  calibrationEl.textContent = 'Game over. Restart to try again.';
+}
+
+async function setupFaceMesh() {
+  const faceMesh = new FaceMesh({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`,
+  });
+
+  faceMesh.setOptions({
+    maxNumFaces: 1,
+    refineLandmarks: false,
+    minDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5,
+  });
+
+  faceMesh.onResults(onResults);
+
+  const camera = new Camera(video, {
+    onFrame: async () => {
+      await faceMesh.send({ image: video });
+    },
+    width: 640,
+    height: 480,
+  });
+
+  try {
+    await camera.start();
+    trackStatus.textContent = 'Tracking: OK';
+    trackStatus.style.color = '#7dffb3';
+    calibrationEl.textContent = 'Center your head and press Start.';
+  } catch (err) {
+    console.error(err);
+    trackStatus.textContent = 'Camera blocked';
+    calibrationEl.textContent = 'Camera unavailable. Allow permission and reload.';
+  }
+}
+
+function onResults(results) {
+  if (!results.multiFaceLandmarks || results.multiFaceLandmarks.length === 0) {
+    if (faceVisible) {
+      keyboardAnchor.x = player.x;
+      keyboardAnchor.y = player.y;
+      keyboardOffset.x = 0;
+      keyboardOffset.y = 0;
+    }
+    faceVisible = false;
+    trackStatus.textContent = 'Face lost';
+    trackStatus.style.color = '#ff6f61';
+    calibrationEl.textContent = 'Face lost. Use arrow keys or WASD for slight movement.';
+    return;
+  }
+  faceVisible = true;
+  const points = results.multiFaceLandmarks[0];
+  // use nose tip (landmark 1) or face center fallback
+  const nose = points[1];
+  const centerX = nose ? nose.x : 0.5;
+  const centerY = nose ? nose.y : 0.5;
+  facePos.x = 1 - centerX; // flip horizontally for mirrored camera feel
+  facePos.y = centerY;
+  filteredFacePos.x = lerp(filteredFacePos.x, facePos.x, smoothing);
+  filteredFacePos.y = lerp(filteredFacePos.y, facePos.y, smoothing);
+  keyboardOffset.x = 0;
+  keyboardOffset.y = 0;
+  trackStatus.textContent = 'Tracking: OK';
+  trackStatus.style.color = '#7dffb3';
+  calibrationEl.textContent = 'Center your head and press Start.';
+}
+
+startBtn.addEventListener('click', () => {
+  resetGame();
+});
+
+restartBtn.addEventListener('click', () => {
+  resetGame();
+});
+
+function onKeyStateChange(event, isDown) {
+  const key = event.key.toLowerCase();
+  if (!moveKeys.has(key)) return;
+  if (isDown) {
+    pressedKeys.add(key);
+  } else {
+    pressedKeys.delete(key);
+  }
+  event.preventDefault();
+}
+
+window.addEventListener('keydown', (event) => onKeyStateChange(event, true));
+window.addEventListener('keyup', (event) => onKeyStateChange(event, false));
+window.addEventListener('blur', () => {
+  pressedKeys.clear();
+});
+
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+
+setupFaceMesh();
